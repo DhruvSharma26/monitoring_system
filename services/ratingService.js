@@ -101,7 +101,9 @@ const get24HourMetrics = async (devUids) => {
             return {
                 averageRating: null,
                 totalRatings: 0,
-                totalUsage: 0
+                totalUsage: 0,
+                averageOdor: null,
+                maxCounter: null
             };
         }
 
@@ -113,11 +115,11 @@ const get24HourMetrics = async (devUids) => {
         const [ratings24h, logs24h] = await Promise.all([
             ParticularRating.find({
                 $or: [{ device_uid: { $in: regexUids } }],
-                timestamp: { $gte: twentyFourHoursAgo }
+                timestamp: { $gte: twentyFourHoursAgo, $lte: now }
             }).lean(),
             SensorData.find({
                 $or: [{ device_uid: { $in: regexUids } }],
-                timestamp: { $gte: twentyFourHoursAgo }
+                timestamp: { $gte: twentyFourHoursAgo, $lte: now }
             }).sort({ timestamp: 1 }).lean()
         ]);
 
@@ -129,27 +131,36 @@ const get24HourMetrics = async (devUids) => {
         }
 
         let totalUsage = 0;
+        let maxCounter = null;
+        let averageOdor = null;
         if (logs24h.length > 0) {
             const counters = logs24h.map(l => Number(l.Counter ?? l.counter ?? l.CounterValue ?? 0) || 0);
-            const maxCounter = Math.max(...counters);
+            maxCounter = Math.max(...counters);
             const minCounter = Math.min(...counters);
             totalUsage = maxCounter > minCounter ? (maxCounter - minCounter) : maxCounter;
             if (totalUsage === 0 && logs24h.length > 0) {
                 totalUsage = logs24h.length;
             }
+
+            const odors = logs24h.map(l => Number(l.OdorSensVal ?? l.OdorLevel ?? 0) || 0);
+            averageOdor = parseFloat((odors.reduce((sum, odor) => sum + odor, 0) / odors.length).toFixed(2));
         }
 
         return {
             averageRating,
             totalRatings,
-            totalUsage
+            totalUsage,
+            averageOdor,
+            maxCounter
         };
     } catch (error) {
         console.error("Error in get24HourMetrics:", error);
         return {
             averageRating: null,
             totalRatings: 0,
-            totalUsage: 0
+            totalUsage: 0,
+            averageOdor: null,
+            maxCounter: null
         };
     }
 };

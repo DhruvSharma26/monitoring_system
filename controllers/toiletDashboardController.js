@@ -88,17 +88,20 @@ const getToilets = async (req, res) => {
 
             // 1. Resolve Assigned Staff (from Device.assignedStaff or active Assignment)
             let assignedStaffName = "Unassigned";
+            let assignedStaffId = "";
             let assignedStaffUserId = "";
             let assignedStaffEmpId = "";
 
             if (device.assignedStaff) {
                 assignedStaffName = device.assignedStaff.name || "Assigned Staff";
+                assignedStaffId = device.assignedStaff._id ? device.assignedStaff._id.toString() : "";
                 assignedStaffUserId = device.assignedStaff.userId || "";
                 assignedStaffEmpId = device.assignedStaff.empId || "";
             } else {
                 const activeAsgn = allActiveAssignments.find(a => a.device && String(a.device) === String(device._id));
                 if (activeAsgn && activeAsgn.staff) {
                     assignedStaffName = activeAsgn.staff.name || "Assigned Staff";
+                    assignedStaffId = activeAsgn.staff._id ? activeAsgn.staff._id.toString() : "";
                     assignedStaffUserId = activeAsgn.staff.userId || "";
                     assignedStaffEmpId = activeAsgn.staff.empId || "";
                 }
@@ -186,16 +189,6 @@ const getToilets = async (req, res) => {
                     lastCleanedByStaffUserId = deviceTask.staff.userId || "";
                     lastCleanedByStaffEmpId = deviceTask.staff.empId || "";
                 }
-            } else if (latestStatus && latestStatus.timestamp) {
-                lastCleanedDate = new Date(latestStatus.timestamp).toISOString();
-                lastCleanedAtFormatted = new Date(latestStatus.timestamp).toLocaleString("en-IN", {
-                    day: "2-digit",
-                    month: "short",
-                    year: "numeric",
-                    hour: "2-digit",
-                    minute: "2-digit",
-                    timeZone: "Asia/Kolkata"
-                });
             }
 
             toilets.push({
@@ -211,12 +204,16 @@ const getToilets = async (req, res) => {
                 last24Hours: {
                     averageRating: metrics24h.averageRating,
                     totalRatings: metrics24h.totalRatings,
-                    totalUsage: metrics24h.totalUsage
+                    totalUsage: metrics24h.totalUsage,
+                    averageOdor: metrics24h.averageOdor,
+                    maxCounter: metrics24h.maxCounter
                 },
                 averageRating: metrics24h.averageRating !== null ? metrics24h.averageRating : 5.0,
                 rating: metrics24h.averageRating !== null ? metrics24h.averageRating : 5.0,
                 totalRatings24h: metrics24h.totalRatings,
                 totalUsage: metrics24h.totalUsage,
+                averageOdor24h: metrics24h.averageOdor,
+                maxCounter24h: metrics24h.maxCounter,
                 usageToday: metrics24h.totalUsage,
 
                 // Cleaning & Staff Info
@@ -224,12 +221,13 @@ const getToilets = async (req, res) => {
                 lastCleanedAt: lastCleanedAtFormatted,
                 lastCleanedDate: lastCleanedDate,
                 lastCleanedTimestamp: lastCleanedDate,
-                lastCleanedByStaff: lastCleanedAtFormatted,
+                lastCleanedByStaff: lastCleanedByStaffName,
                 lastCleanedByStaffName: lastCleanedByStaffName,
                 lastCleanedByStaffUserId: lastCleanedByStaffUserId,
                 lastCleanedByStaffEmpId: lastCleanedByStaffEmpId,
 
                 assignedStaffName: assignedStaffName,
+                assignedStaffId: assignedStaffId,
                 assignedStaffUserId: assignedStaffUserId,
                 assignedStaffEmpId: assignedStaffEmpId,
 
@@ -241,7 +239,11 @@ const getToilets = async (req, res) => {
                 OdorLevel: isToday ? (Number(latestStatus.OdorLevel ?? latestStatus.OdorSensVal) || 0) : 0,
                 latitude: device.latitude,
                 longitude: device.longitude,
-                timestamp: latestStatus.timestamp || device.createdAt
+                timestamp: latestStatus.timestamp || device.createdAt,
+                lastCommunicationAt: latestStatus.timestamp || null,
+                currentOdorTimestamp: latestStatus.OdorSensVal != null || latestStatus.OdorLevel != null
+                    ? latestStatus.timestamp || null
+                    : null
             });
         }
 

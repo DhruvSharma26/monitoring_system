@@ -7,6 +7,8 @@ require("../middleware/authMiddleware");
 
 const {
     getToiletDetails,
+    getToiletAnalytics,
+    getToiletFeedbackCounts,
     markToiletClean,
     postToiletTelemetry
 } = require(
@@ -17,6 +19,18 @@ router.get(
     "/:deviceId",
     authMiddleware,
     getToiletDetails
+);
+
+router.get(
+    "/:deviceId/analytics",
+    authMiddleware,
+    getToiletAnalytics
+);
+
+router.get(
+    "/:deviceId/feedback-counts",
+    authMiddleware,
+    getToiletFeedbackCounts
 );
 
 router.post(

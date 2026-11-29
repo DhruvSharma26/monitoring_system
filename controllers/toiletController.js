@@ -7,6 +7,7 @@ const User = require("../models/User");
 const Alert = require("../models/Alert");
 const Settings = require("../models/Settings");
 const ratingService = require("../services/ratingService");
+const { classifyTelemetry } = require("../services/alertClassifier");
 
 const getToiletDetails = async (req, res) => {
     try {
@@ -72,6 +73,11 @@ const getToiletDetails = async (req, res) => {
         const userSettings = settings || (await Settings.findOne().lean()) || { counterThreshold: 100, odorThreshold: 200 };
         const odorThreshold = Number(userSettings?.odorThreshold) || 200;
         const counterThreshold = Number(userSettings?.counterThreshold) || 100;
+        const asValidDate = value => {
+            if (!value) return null;
+            const date = new Date(value);
+            return Number.isNaN(date.getTime()) ? null : date;
+        };
 
         // Latest MQTT status
         let latestStatus = {};
@@ -79,8 +85,11 @@ const getToiletDetails = async (req, res) => {
             const matchUid = (item.device_uid && devUids.some(u => u.toLowerCase() === item.device_uid.toLowerCase())) ||
                              (item.deviceId && devUids.some(u => u.toLowerCase() === item.deviceId.toLowerCase()));
             if (matchUid) {
-                latestStatus = item;
-                break;
+                const itemTimestamp = asValidDate(item.timestamp || item.updatedAt || item.createdAt);
+                const currentTimestamp = asValidDate(latestStatus.timestamp || latestStatus.updatedAt || latestStatus.createdAt);
+                if (!currentTimestamp || (itemTimestamp && itemTimestamp > currentTimestamp)) {
+                    latestStatus = item;
+                }
             }
         }
 
@@ -115,7 +124,7 @@ const getToiletDetails = async (req, res) => {
             return false;
         });
 
-        let lastCleanedByStaff = "Not yet cleaned today";
+        let lastCleanedByStaff = "";
         let lastCleanedDate = null;
         let lastCleanedByStaffName = "";
         let lastCleanedByStaffUserId = "";
@@ -125,30 +134,24 @@ const getToiletDetails = async (req, res) => {
             const cleanedDate = lastCompletedTask.completedAt || lastCompletedTask.verifiedAt || lastCompletedTask.submittedAt || lastCompletedTask.updatedAt;
             if (cleanedDate) {
                 lastCleanedDate = new Date(cleanedDate).toISOString();
-                lastCleanedByStaff = new Date(cleanedDate).toLocaleString("en-IN", {
-                    day: "2-digit",
-                    month: "short",
-                    year: "numeric",
-                    hour: "2-digit",
-                    minute: "2-digit",
-                    timeZone: "Asia/Kolkata"
-                });
             }
-            if (lastCompletedTask.staff) {
-                lastCleanedByStaffName = lastCompletedTask.staff.name || "";
-                lastCleanedByStaffUserId = lastCompletedTask.staff.userId || "";
-                lastCleanedByStaffEmpId = lastCompletedTask.staff.empId || "";
+            const looksLikeDate = value =>
+                /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(value.trim()) ||
+                /^\d{1,2}\s+[A-Za-z]{3,}\s+\d{4}(?:,|\s|$)/.test(value.trim());
+            const latestAttempt = Array.isArray(lastCompletedTask.attempts)
+                ? [...lastCompletedTask.attempts].reverse().find(attempt =>
+                    typeof attempt.staffName === "string" &&
+                    attempt.staffName.trim() &&
+                    !looksLikeDate(attempt.staffName))
+                : null;
+            const cleanerName = [lastCompletedTask.staff?.name, latestAttempt?.staffName]
+                .find(name => typeof name === "string" && name.trim() && !looksLikeDate(name)) || "";
+            if (cleanerName) {
+                lastCleanedByStaffName = cleanerName;
+                lastCleanedByStaffUserId = lastCompletedTask.staff?.userId || "";
+                lastCleanedByStaffEmpId = lastCompletedTask.staff?.empId || "";
+                lastCleanedByStaff = lastCleanedByStaffName;
             }
-        } else if (latestStatus && latestStatus.timestamp) {
-            lastCleanedDate = new Date(latestStatus.timestamp).toISOString();
-            lastCleanedByStaff = new Date(latestStatus.timestamp).toLocaleString("en-IN", {
-                day: "2-digit",
-                month: "short",
-                year: "numeric",
-                hour: "2-digit",
-                minute: "2-digit",
-                timeZone: "Asia/Kolkata"
-            });
         }
 
         // 3. Build Telemetry Fusion for 7-Day History
@@ -259,8 +262,39 @@ const getToiletDetails = async (req, res) => {
         const todayDateStr = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
         const isLatestToday = Boolean(latestDateStr && latestDateStr === todayDateStr);
 
-        let currentCounter = isLatestToday ? (Number(latestStatus?.Counter ?? latestStatus?.CounterValue) || 0) : 0;
-        let currentOdor = isLatestToday ? (Number(latestStatus?.OdorSensVal ?? latestStatus?.OdorLevel) || 0) : 0;
+        let totalUsage = isLatestToday ? (Number(latestStatus?.Counter ?? latestStatus?.CounterValue) || 0) : 0;
+        const latestSensorLog = sensorLogs[0] || null;
+        const latestSensorTimestamp = asValidDate(latestSensorLog?.timestamp || latestSensorLog?.createdAt);
+        const lastCommunicationDate = latestSensorTimestamp;
+
+        const isLiveTimestamp = timestamp => Boolean(
+            timestamp &&
+            timestamp.getTime() <= now.getTime() &&
+            timestamp.getTime() >= now.getTime() - 60 * 60 * 1000
+        );
+        const getLiveReading = fields => {
+            const log = sensorLogs.find(sensorLog => {
+                const timestamp = asValidDate(sensorLog.timestamp || sensorLog.createdAt);
+                const value = fields
+                    .map(field => sensorLog[field])
+                    .find(fieldValue => fieldValue !== undefined && fieldValue !== null);
+                return value !== undefined && value !== null && isLiveTimestamp(timestamp);
+            });
+            if (!log) return null;
+
+            return {
+                value: fields
+                    .map(field => log[field])
+                    .find(fieldValue => fieldValue !== undefined && fieldValue !== null),
+                timestamp: asValidDate(log.timestamp || log.createdAt)
+            };
+        };
+        const currentCounterReading = getLiveReading(["Counter", "CounterValue"]);
+        const currentOdorReading = getLiveReading(["OdorSensVal", "OdorLevel"]);
+        const currentCounter = currentCounterReading ? (Number(currentCounterReading.value) || 0) : null;
+        const currentCounterTimestamp = currentCounterReading ? currentCounterReading.timestamp.toISOString() : null;
+        const currentOdor = currentOdorReading ? (Number(currentOdorReading.value) || 0) : null;
+        const currentOdorTimestamp = currentOdorReading ? currentOdorReading.timestamp.toISOString() : null;
         let currentFeedback = isLatestToday ? (latestStatus?.feedback || 1) : 1;
 
         // Filter sensor logs strictly for today's date in IST
@@ -271,13 +305,15 @@ const getToiletDetails = async (req, res) => {
 
         if (todaySensorLogs.length > 0) {
             const maxTodayCounter = Math.max(...todaySensorLogs.map(l => Number(l.Counter ?? l.CounterValue) || 0));
-            if (maxTodayCounter > currentCounter) currentCounter = maxTodayCounter;
+            if (maxTodayCounter > totalUsage) totalUsage = maxTodayCounter;
 
-            const maxTodayOdor = Math.max(...todaySensorLogs.map(l => Number(l.OdorSensVal ?? l.OdorLevel) || 0));
-            if (maxTodayOdor > currentOdor) currentOdor = maxTodayOdor;
         }
 
-        let totalUsage = currentCounter;
+        const todayOdorReadings = todaySensorLogs.map(l => Number(l.OdorSensVal ?? l.OdorLevel) || 0);
+        if (isLatestToday && (latestStatus?.OdorSensVal !== undefined || latestStatus?.OdorLevel !== undefined)) {
+            todayOdorReadings.push(Number(latestStatus.OdorSensVal ?? latestStatus.OdorLevel) || 0);
+        }
+        const todayPeakOdor = todayOdorReadings.length > 0 ? Math.max(...todayOdorReadings) : null;
 
         const liveSensorObj = {
             Counter: currentCounter,
@@ -285,7 +321,9 @@ const getToiletDetails = async (req, res) => {
             OdorSensVal: currentOdor,
             OdorLevel: currentOdor,
             feedback: currentFeedback,
-            timestamp: isLatestToday ? latestStatus.timestamp : new Date()
+            timestamp: lastCommunicationDate ? lastCommunicationDate.toISOString() : null,
+            counterTimestamp: currentCounterTimestamp,
+            odorTimestamp: currentOdorTimestamp
         };
 
         const resolvedStaff = device.assignedStaff || assignedUser || null;
@@ -299,12 +337,16 @@ const getToiletDetails = async (req, res) => {
             latestSensor: liveSensorObj,
             currentCounter: currentCounter,
             currentCounterValue: currentCounter,
+            currentCounterTimestamp,
             currentOdor: currentOdor,
             currentOdorLevel: currentOdor,
+            todayPeakOdor,
+            currentOdorTimestamp,
+            lastCommunicationAt: lastCommunicationDate ? lastCommunicationDate.toISOString() : null,
 
             // Last Cleaned information
-            lastCleaned: lastCleanedByStaff,
-            lastCleanedAt: lastCleanedByStaff,
+            lastCleaned: lastCleanedDate || "Not cleaned yet",
+            lastCleanedAt: lastCleanedDate,
             lastCleanedDate: lastCleanedDate,
             lastCleanedTimestamp: lastCleanedDate,
             lastCleanedByStaff,
@@ -314,6 +356,7 @@ const getToiletDetails = async (req, res) => {
 
             // Staff assignment
             assignedStaffName: resolvedStaff?.name || "",
+            assignedStaffId: resolvedStaff?._id ? resolvedStaff._id.toString() : "",
             assignedStaffUserId: resolvedStaff?.userId || "",
             assignedStaffEmpId: resolvedStaff?.empId || "",
 
@@ -338,6 +381,249 @@ const getToiletDetails = async (req, res) => {
     }
 };
 
+const getToiletAnalytics = async (req, res) => {
+    try {
+        const { deviceId } = req.params;
+        const parseDate = value => {
+            const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ""));
+            if (!match) return null;
+
+            const year = Number(match[1]);
+            const month = Number(match[2]);
+            const day = Number(match[3]);
+            const date = new Date(Date.UTC(year, month - 1, day));
+            if (date.getUTCFullYear() !== year ||
+                date.getUTCMonth() !== month - 1 ||
+                date.getUTCDate() !== day) {
+                return null;
+            }
+            return { year, month, day, date, key: match[0] };
+        };
+
+        const fromDate = parseDate(req.query.from);
+        const toDate = parseDate(req.query.to);
+        if (!fromDate || !toDate) {
+            return res.status(400).json({ success: false, message: "Valid from and to dates (YYYY-MM-DD) are required" });
+        }
+
+        const dayMilliseconds = 24 * 60 * 60 * 1000;
+        const rangeDays = Math.round((toDate.date - fromDate.date) / dayMilliseconds) + 1;
+        if (rangeDays < 1) {
+            return res.status(400).json({ success: false, message: "The end date must not be before the start date" });
+        }
+        if (rangeDays > 7) {
+            return res.status(400).json({ success: false, message: "Analytics date range cannot exceed 7 days" });
+        }
+
+        const istOffset = 330 * 60 * 1000;
+        const start = new Date(fromDate.date.getTime() - istOffset);
+        const end = new Date(toDate.date.getTime() + dayMilliseconds - istOffset);
+        const selectedDays = Array.from({ length: rangeDays }, (_, index) =>
+            new Date(fromDate.date.getTime() + index * dayMilliseconds).toISOString().slice(0, 10)
+        );
+        const isObjectId = mongoose.Types.ObjectId.isValid(deviceId);
+        const device = await Device.findOne({
+            $or: isObjectId
+                ? [{ _id: deviceId }, { deviceId }, { device_uid: deviceId }]
+                : [{ deviceId }, { device_uid: deviceId }]
+        }).select("_id deviceId device_uid");
+
+        if (!device) {
+            return res.status(404).json({ success: false, message: "Device not found" });
+        }
+
+        const deviceUids = [device.device_uid, device.deviceId].filter(Boolean);
+        const deviceUidPatterns = deviceUids.map(uid =>
+            new RegExp(`^${uid.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&")}$`, "i")
+        );
+        const dateRange = { $gte: start, $lt: end };
+        const deviceFilter = {
+            $or: [
+                { device: device._id },
+                { device_uid: { $in: deviceUidPatterns } },
+                { deviceId: { $in: deviceUidPatterns } }
+            ]
+        };
+
+        const [sensorLogs, tasks] = await Promise.all([
+            SensorData.find({
+                $and: [
+                    { $or: [{ device_uid: { $in: deviceUidPatterns } }, { deviceId: { $in: deviceUidPatterns } }] },
+                    { timestamp: dateRange }
+                ]
+            }).sort({ timestamp: 1 }).lean(),
+            Task.find({
+                $and: [
+                    deviceFilter,
+                    { status: { $in: ["COMPLETED", "VERIFIED", "RESOLVED"] } },
+                    {
+                        $or: [
+                            { completedAt: dateRange },
+                            { verifiedAt: dateRange },
+                            { submittedAt: dateRange },
+                            { updatedAt: dateRange }
+                        ]
+                    }
+                ]
+            }).lean()
+        ]);
+
+        const counterDays = new Map();
+        const odorDays = new Map();
+        const ratingDays = new Map();
+        const cleaningDays = new Map();
+        const getIstDateKey = timestamp =>
+            new Date(timestamp.getTime() + istOffset).toISOString().slice(0, 10);
+        const getSensorValue = (preferred, fallback) => {
+            const preferredValue = preferred == null ? null : Number(preferred);
+            const fallbackValue = fallback == null ? null : Number(fallback);
+            if (Number.isFinite(preferredValue) && preferredValue !== 0) return preferredValue;
+            if (Number.isFinite(fallbackValue)) return fallbackValue;
+            return Number.isFinite(preferredValue) ? preferredValue : null;
+        };
+        const addAverageValue = (days, dateKey, value) => {
+            const bucket = days.get(dateKey) || { sum: 0, count: 0 };
+            bucket.sum += value;
+            bucket.count += 1;
+            days.set(dateKey, bucket);
+        };
+
+        for (const log of sensorLogs) {
+            const timestamp = new Date(log.timestamp || log.createdAt);
+            if (Number.isNaN(timestamp.getTime()) || timestamp < start || timestamp >= end) continue;
+
+            const dateKey = getIstDateKey(timestamp);
+            const counter = getSensorValue(log.CounterValue, log.Counter);
+            if (counter !== null) {
+                const value = counter;
+                counterDays.set(dateKey, Math.max(counterDays.get(dateKey) ?? value, value));
+            }
+
+            const odor = getSensorValue(log.OdorSensVal, log.OdorLevel);
+            if (odor !== null) {
+                addAverageValue(odorDays, dateKey, odor);
+            }
+
+            const feedback = Number(log.feedback);
+            if (Number.isFinite(feedback) && feedback >= 0 && feedback <= 4) {
+                addAverageValue(ratingDays, dateKey, ratingService.getFeedbackRating(feedback));
+            }
+        }
+
+        for (const task of tasks) {
+            const completedAt = task.completedAt || task.verifiedAt || task.submittedAt || task.updatedAt;
+            if (!completedAt) continue;
+            const timestamp = new Date(completedAt);
+            if (Number.isNaN(timestamp.getTime()) || timestamp < start || timestamp >= end) continue;
+            const dateKey = getIstDateKey(timestamp);
+            cleaningDays.set(dateKey, (cleaningDays.get(dateKey) || 0) + 1);
+        }
+
+        const toPoints = (days, valueForBucket, emptyDaysAreData = false) =>
+            selectedDays.map(dateKey => {
+                const hasData = days.has(dateKey) || emptyDaysAreData;
+                const [year, month, day] = dateKey.split("-").map(Number);
+                const dayLabel = new Date(Date.UTC(year, month - 1, day, 12))
+                    .toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC" });
+                return {
+                    day: dayLabel,
+                    date: dateKey,
+                    value: days.has(dateKey) ? valueForBucket(days.get(dateKey)) : 0,
+                    hasData
+                };
+            });
+
+        return res.status(200).json({
+            success: true,
+            from: fromDate.key,
+            to: toDate.key,
+            analytics: {
+                counterHistory: toPoints(counterDays, value => value),
+                odorHistory: toPoints(odorDays, bucket => Number((bucket.sum / bucket.count).toFixed(2))),
+                ratingHistory: toPoints(ratingDays, bucket => Number((bucket.sum / bucket.count).toFixed(2))),
+                cleaningHistory: toPoints(cleaningDays, value => value, true)
+            }
+        });
+    } catch (error) {
+        console.error("Error in getToiletAnalytics:", error);
+        return res.status(500).json({ success: false, message: "Server Error" });
+    }
+};
+
+const getToiletFeedbackCounts = async (req, res) => {
+    try {
+        const { deviceId } = req.params;
+        const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(req.query.date || ""));
+        if (!dateMatch) {
+            return res.status(400).json({ success: false, message: "A valid date (YYYY-MM-DD) is required" });
+        }
+
+        const year = Number(dateMatch[1]);
+        const month = Number(dateMatch[2]);
+        const day = Number(dateMatch[3]);
+        const calendarDate = new Date(Date.UTC(year, month - 1, day));
+        if (calendarDate.getUTCFullYear() !== year ||
+            calendarDate.getUTCMonth() !== month - 1 ||
+            calendarDate.getUTCDate() !== day) {
+            return res.status(400).json({ success: false, message: "Invalid calendar date" });
+        }
+
+        const start = new Date(Date.UTC(year, month - 1, day) - 330 * 60 * 1000);
+        const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+        const isObjectId = mongoose.Types.ObjectId.isValid(deviceId);
+        const device = await Device.findOne({
+            $or: isObjectId
+                ? [{ _id: deviceId }, { deviceId }, { device_uid: deviceId }]
+                : [{ deviceId }, { device_uid: deviceId }]
+        }).select("_id deviceId device_uid adminId");
+
+        if (!device) {
+            return res.status(404).json({ success: false, message: "Device not found" });
+        }
+
+        const deviceUids = [device.device_uid, device.deviceId].filter(Boolean);
+        const deviceUidPatterns = deviceUids.map(uid =>
+            new RegExp(`^${uid.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&")}$`, "i")
+        );
+        const [sensorLogs, settings] = await Promise.all([
+            SensorData.find({
+                $and: [
+                    { $or: [{ device_uid: { $in: deviceUidPatterns } }, { deviceId: { $in: deviceUidPatterns } }] },
+                    { timestamp: { $gte: start, $lt: end } }
+                ]
+            }).lean(),
+            Settings.findOne({ adminId: device.adminId || req.user.id }).lean()
+                .then(result => result || Settings.findOne().lean())
+        ]);
+
+        const counts = { clean: 0, needsAttention: 0, critical: 0 };
+        for (const log of sensorLogs) {
+            const result = classifyTelemetry(
+                log.feedback,
+                log.Counter ?? log.CounterValue,
+                log.OdorSensVal ?? log.OdorLevel,
+                settings
+            );
+            if (result.status === "Critical") {
+                counts.critical += 1;
+            } else if (result.status === "Need Attention") {
+                counts.needsAttention += 1;
+            } else {
+                counts.clean += 1;
+            }
+        }
+
+        return res.status(200).json({
+            success: true,
+            date: dateMatch[0],
+            counts: { ...counts, total: sensorLogs.length }
+        });
+    } catch (error) {
+        console.error("Error in getToiletFeedbackCounts:", error);
+        return res.status(500).json({ success: false, message: "Server Error" });
+    }
+};
+
 const markToiletClean = async (req, res) => {
     try {
         const { deviceId } = req.params;
@@ -349,27 +635,11 @@ const markToiletClean = async (req, res) => {
         });
         if (!device) return res.status(404).json({ success: false, message: "Device not found" });
 
-        const cleanNow = new Date();
-        const yyyyC = cleanNow.getFullYear();
-        const mmC = String(cleanNow.getMonth() + 1).padStart(2, '0');
-        const ddC = String(cleanNow.getDate()).padStart(2, '0');
-        const cleanDateStr = `${yyyyC}-${mmC}-${ddC}`;
-
         await LatestDeviceStatus.findOneAndUpdate(
             { $or: [{ device_uid: device.device_uid }, { deviceId: device.deviceId }] },
-            { $set: { feedback: 0, Counter: 0, OdorSensVal: 0, timestamp: cleanNow, date: cleanDateStr } },
+            { $set: { feedback: 0 } },
             { upsert: true, new: true }
         );
-
-        await SensorData.create({
-            device_uid: device.device_uid,
-            deviceId: device.deviceId,
-            feedback: 0,
-            Counter: 0,
-            OdorSensVal: 0,
-            timestamp: cleanNow,
-            date: cleanDateStr
-        });
 
         res.status(200).json({ success: true, message: "Toilet marked as clean" });
     } catch (error) {
@@ -491,6 +761,8 @@ const postToiletTelemetry = async (req, res) => {
 
 module.exports = {
     getToiletDetails,
+    getToiletAnalytics,
+    getToiletFeedbackCounts,
     markToiletClean,
     postToiletTelemetry
 };
