@@ -154,6 +154,38 @@ const getToiletDetails = async (req, res) => {
             }
         }
 
+        const toIstDateKey = timestamp =>
+            new Date(timestamp.getTime() + 330 * 60 * 1000).toISOString().slice(0, 10);
+        const latestCleaningDate = (allCompletedTasks || []).reduce((latest, task) => {
+            const timestamp = [
+                task.completedAt,
+                task.verifiedAt,
+                task.submittedAt,
+                task.updatedAt
+            ].map(asValidDate).find(Boolean);
+            return timestamp && (!latest || timestamp > latest) ? timestamp : latest;
+        }, null);
+        const lastCleanedIstDate = latestCleaningDate
+            ? toIstDateKey(latestCleaningDate)
+            : null;
+        const dailyCounterMaxima = new Map();
+        (sensorLogs || []).forEach(log => {
+            const timestamp = asValidDate(log.timestamp || log.createdAt);
+            if (!timestamp) return;
+
+            const istDate = toIstDateKey(timestamp);
+            if (lastCleanedIstDate && istDate <= lastCleanedIstDate) return;
+
+            const counterValues = [log.Counter, log.CounterValue]
+                .map(Number)
+                .filter(Number.isFinite);
+            if (counterValues.length === 0) return;
+            const counter = Math.max(...counterValues);
+            dailyCounterMaxima.set(istDate, Math.max(dailyCounterMaxima.get(istDate) || 0, counter));
+        });
+        const countSinceLastCleaned = [...dailyCounterMaxima.values()]
+            .reduce((total, dailyMaximum) => total + dailyMaximum, 0);
+
         // 3. Build Telemetry Fusion for 7-Day History
         const allTelemetry = [];
         (sensorLogs || []).forEach(s => {
@@ -334,6 +366,7 @@ const getToiletDetails = async (req, res) => {
             status,
             averageRating,
             totalUsage,
+            countSinceLastCleaned,
             latestSensor: liveSensorObj,
             currentCounter: currentCounter,
             currentCounterValue: currentCounter,
