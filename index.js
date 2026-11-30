@@ -243,20 +243,22 @@ function connectMQTT() {
         }
 
         const parseMqttTimestamp = (ts) => {
-          if (!ts) return new Date();
+          if (!ts) return null;
           if (ts instanceof Date) return ts;
           if (typeof ts === 'number') {
-            return new Date(ts < 1e11 ? ts * 1000 : ts);
+            const parsed = new Date(ts < 1e11 ? ts * 1000 : ts);
+            return isNaN(parsed.getTime()) ? null : parsed;
           }
           if (typeof ts === 'string') {
             let cleanStr = ts.trim();
+            if (!cleanStr) return null;
             if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}/.test(cleanStr)) {
               cleanStr = cleanStr.replace(' ', 'T');
             }
             const parsed = new Date(cleanStr);
             if (!isNaN(parsed.getTime())) return parsed;
           }
-          return new Date();
+          return null;
         };
 
         const getISTDateString = (dateInput) => {
@@ -266,14 +268,14 @@ function connectMQTT() {
         };
 
         const isTodayIST = (dateInput) => {
-          if (!dateInput) return true;
+          if (!dateInput) return false;
           const inputDateStr = getISTDateString(dateInput);
           const todayDateStr = getISTDateString(new Date());
           return Boolean(inputDateStr && inputDateStr === todayDateStr);
         };
 
         const recordTimestamp = parseMqttTimestamp(payload.timestamp);
-        const dateStr = getISTDateString(recordTimestamp) || new Date().toISOString().split('T')[0];
+        const dateStr = getISTDateString(recordTimestamp);
 
         const sensorPayload = {
           device_uid: du,
@@ -310,8 +312,13 @@ function connectMQTT() {
         console.log(`💾 Historical SensorData saved for device ${du} (date: ${dateStr})`);
 
         // Check if timestamp belongs to current day (IST)
-        const isCurrentDayEvent = isTodayIST(payload.timestamp);
+        const isCurrentDayEvent =
+          recordTimestamp !== null && isTodayIST(recordTimestamp);
         if (!isCurrentDayEvent) {
+          if (!recordTimestamp) {
+            console.log(`ℹ️ MQTT payload for device ${du} has no valid timestamp — saved to historical SensorData, but skipping live status update & alert creation.`);
+            return;
+          }
           console.log(`ℹ️ MQTT payload timestamp [${payload.timestamp}] date (${getISTDateString(payload.timestamp)}) is NOT today (${getISTDateString(new Date())}) in IST — Saved to historical SensorData for reports/graphs, but skipping live status update & alert creation.`);
           return;
         }

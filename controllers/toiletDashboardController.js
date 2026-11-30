@@ -239,7 +239,7 @@ const getToilets = async (req, res) => {
                 OdorLevel: isToday ? (Number(latestStatus.OdorLevel ?? latestStatus.OdorSensVal) || 0) : 0,
                 latitude: device.latitude,
                 longitude: device.longitude,
-                timestamp: latestStatus.timestamp || device.createdAt,
+                timestamp: latestStatus.timestamp || null,
                 lastCommunicationAt: latestStatus.timestamp || null,
                 currentOdorTimestamp: latestStatus.OdorSensVal != null || latestStatus.OdorLevel != null
                     ? latestStatus.timestamp || null

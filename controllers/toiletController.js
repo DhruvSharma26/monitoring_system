@@ -1,4 +1,3 @@
-const mongoose = require("mongoose");
 const Device = require("../models/Device");
 const LatestDeviceStatus = require("../models/LatestDeviceStatus");
 const SensorData = require("../models/SensorData");
@@ -8,17 +7,18 @@ const Alert = require("../models/Alert");
 const Settings = require("../models/Settings");
 const ratingService = require("../services/ratingService");
 const { classifyTelemetry } = require("../services/alertClassifier");
+const {
+    buildDeviceLookupQuery,
+    deviceIdentifierRegex
+} = require("../services/deviceLookup");
 
 const getToiletDetails = async (req, res) => {
     try {
         const { deviceId } = req.params;
 
-        const isObjectId = mongoose.Types.ObjectId.isValid(deviceId);
-        const device = await Device.findOne({
-            $or: isObjectId
-                ? [{ _id: deviceId }, { deviceId }, { device_uid: deviceId }]
-                : [{ deviceId }, { device_uid: deviceId }]
-        }).populate("assignedStaff", "name empId userId email mobile_number designation");
+        const device = await Device.findOne(
+            buildDeviceLookupQuery(deviceId)
+        ).populate("assignedStaff", "name empId userId email mobile_number designation");
 
         if (!device) {
             return res.status(404).json({ success: false, message: "Device not found" });
@@ -30,7 +30,7 @@ const getToiletDetails = async (req, res) => {
             device._id ? device._id.toString() : null
         ].filter(Boolean);
 
-        const regexUids = devUids.map(u => new RegExp(`^${u}$`, "i"));
+        const regexUids = devUids.map(deviceIdentifierRegex);
 
         const tenDaysAgo = new Date();
         tenDaysAgo.setDate(tenDaysAgo.getDate() - 10);
@@ -295,9 +295,7 @@ const getToiletDetails = async (req, res) => {
         const isLatestToday = Boolean(latestDateStr && latestDateStr === todayDateStr);
 
         let totalUsage = isLatestToday ? (Number(latestStatus?.Counter ?? latestStatus?.CounterValue) || 0) : 0;
-        const latestSensorLog = sensorLogs[0] || null;
-        const latestSensorTimestamp = asValidDate(latestSensorLog?.timestamp || latestSensorLog?.createdAt);
-        const lastCommunicationDate = latestSensorTimestamp;
+        const lastCommunicationDate = asValidDate(latestStatus.timestamp);
 
         const isLiveTimestamp = timestamp => Boolean(
             timestamp &&
@@ -454,21 +452,16 @@ const getToiletAnalytics = async (req, res) => {
         const selectedDays = Array.from({ length: rangeDays }, (_, index) =>
             new Date(fromDate.date.getTime() + index * dayMilliseconds).toISOString().slice(0, 10)
         );
-        const isObjectId = mongoose.Types.ObjectId.isValid(deviceId);
-        const device = await Device.findOne({
-            $or: isObjectId
-                ? [{ _id: deviceId }, { deviceId }, { device_uid: deviceId }]
-                : [{ deviceId }, { device_uid: deviceId }]
-        }).select("_id deviceId device_uid");
+        const device = await Device.findOne(
+            buildDeviceLookupQuery(deviceId)
+        ).select("_id deviceId device_uid");
 
         if (!device) {
             return res.status(404).json({ success: false, message: "Device not found" });
         }
 
         const deviceUids = [device.device_uid, device.deviceId].filter(Boolean);
-        const deviceUidPatterns = deviceUids.map(uid =>
-            new RegExp(`^${uid.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&")}$`, "i")
-        );
+        const deviceUidPatterns = deviceUids.map(deviceIdentifierRegex);
         const dateRange = { $gte: start, $lt: end };
         const deviceFilter = {
             $or: [
@@ -603,21 +596,16 @@ const getToiletFeedbackCounts = async (req, res) => {
 
         const start = new Date(Date.UTC(year, month - 1, day) - 330 * 60 * 1000);
         const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
-        const isObjectId = mongoose.Types.ObjectId.isValid(deviceId);
-        const device = await Device.findOne({
-            $or: isObjectId
-                ? [{ _id: deviceId }, { deviceId }, { device_uid: deviceId }]
-                : [{ deviceId }, { device_uid: deviceId }]
-        }).select("_id deviceId device_uid adminId");
+        const device = await Device.findOne(
+            buildDeviceLookupQuery(deviceId)
+        ).select("_id deviceId device_uid adminId");
 
         if (!device) {
             return res.status(404).json({ success: false, message: "Device not found" });
         }
 
         const deviceUids = [device.device_uid, device.deviceId].filter(Boolean);
-        const deviceUidPatterns = deviceUids.map(uid =>
-            new RegExp(`^${uid.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&")}$`, "i")
-        );
+        const deviceUidPatterns = deviceUids.map(deviceIdentifierRegex);
         const [sensorLogs, settings] = await Promise.all([
             SensorData.find({
                 $and: [
@@ -660,12 +648,9 @@ const getToiletFeedbackCounts = async (req, res) => {
 const markToiletClean = async (req, res) => {
     try {
         const { deviceId } = req.params;
-        const isObjectId = mongoose.Types.ObjectId.isValid(deviceId);
-        const device = await Device.findOne({
-            $or: isObjectId
-                ? [{ _id: deviceId }, { deviceId }, { device_uid: deviceId }]
-                : [{ deviceId }, { device_uid: deviceId }]
-        });
+        const device = await Device.findOne(
+            buildDeviceLookupQuery(deviceId)
+        );
         if (!device) return res.status(404).json({ success: false, message: "Device not found" });
 
         await LatestDeviceStatus.findOneAndUpdate(
@@ -686,12 +671,9 @@ const postToiletTelemetry = async (req, res) => {
         const { deviceId } = req.params;
         const { Counter, OdorSensVal, feedback } = req.body;
 
-        const isObjectId = mongoose.Types.ObjectId.isValid(deviceId);
-        const device = await Device.findOne({
-            $or: isObjectId
-                ? [{ _id: deviceId }, { deviceId }, { device_uid: deviceId }]
-                : [{ deviceId }, { device_uid: deviceId }]
-        });
+        const device = await Device.findOne(
+            buildDeviceLookupQuery(deviceId)
+        );
 
         if (!device) return res.status(404).json({ success: false, message: "Device not found" });
 
