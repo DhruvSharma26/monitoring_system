@@ -1,7 +1,5 @@
 const mongoose = require("mongoose");
 const Device = require("../models/Device");
-const User = require("../models/User");
-const LatestDeviceStatus = require("../models/LatestDeviceStatus");
 const googleMapsService = require("../services/googleMapsService");
 
 const registerDevice = async (req, res) => {
@@ -78,7 +76,10 @@ const registerDevice = async (req, res) => {
 
 const getDevices = async (req, res) => {
     try {
-        const devices = await Device.find({ adminId: req.user.id }).sort({ createdAt: -1 });
+        const devices = await Device.find({
+            adminId: req.user.id,
+            isRemoved: { $ne: true }
+        }).sort({ createdAt: -1 });
         res.status(200).json({
             success: true,
             devices
@@ -94,7 +95,10 @@ const getDevices = async (req, res) => {
 
 const getDeviceById = async (req, res) => {
     try {
-        const device = await Device.findById(req.params.id);
+        const device = await Device.findOne({
+            _id: req.params.id,
+            isRemoved: { $ne: true }
+        });
         if (!device) {
             return res.status(404).json({
                 success: false,
@@ -188,7 +192,8 @@ const deleteDevice = async (req, res) => {
             $or: isObjectId
                 ? [{ _id: id }, { deviceId: id }, { device_uid: id }]
                 : [{ deviceId: id }, { device_uid: id }],
-            adminId: req.user.id
+            adminId: req.user.id,
+            isRemoved: { $ne: true }
         });
 
         if (!device) {
@@ -198,45 +203,9 @@ const deleteDevice = async (req, res) => {
             });
         }
 
-        const now = new Date();
-
-        // 1. Deactivate active Assignment records for this device
-        const Assignment = require("../models/Assignment");
-        await Assignment.updateMany(
-            { device: device._id, status: "ACTIVE" },
-            { $set: { status: "INACTIVE", unassignedAt: now } }
-        );
-
-        // 2. Unassign staff associated with device in User collection
-        await User.updateMany(
-            { assignedDevice: device._id },
-            { $unset: { assignedDevice: 1 } }
-        );
-
-        // 3. Cancel unstarted active tasks for deleted device so staff no longer see/act on them
-        const Task = require("../models/Task");
-        const openTasks = await Task.find({ device: device._id, status: "ASSIGNED", startedAt: { $exists: false } });
-        for (const t of openTasks) {
-            t.status = "CANCELLED";
-            t.timeline.push({
-                status: "CANCELLED",
-                timestamp: now,
-                updatedBy: req.user ? req.user.id : null,
-                notes: "Task cancelled automatically due to device deletion by admin"
-            });
-            await t.save();
-        }
-
-        // 4. Resolve active open alerts for deleted device so they no longer generate operational actions
-        const Alert = require("../models/Alert");
-        await Alert.updateMany(
-            { $or: [{ device: device._id }, { device_uid: device.device_uid }], status: { $in: ["OPEN", "ASSIGNED"] } },
-            { $set: { status: "RESOLVED", resolvedAt: now } }
-        );
-
-        // 5. Delete latest status and device record
-        await LatestDeviceStatus.deleteMany({ device_uid: device.device_uid });
-        await Device.findByIdAndDelete(device._id);
+        device.isRemoved = true;
+        device.removedAt = new Date();
+        await device.save();
 
         if (global.io) {
             global.io.emit("device_deleted", { deviceId: device._id, device_uid: device.device_uid });
@@ -245,7 +214,7 @@ const deleteDevice = async (req, res) => {
 
         res.status(200).json({
             success: true,
-            message: "Device removed successfully"
+            message: "Device removed from your list. Historical data is preserved."
         });
     } catch (error) {
         console.error("Error in deleteDevice:", error);

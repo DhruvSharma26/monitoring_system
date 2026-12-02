@@ -3,6 +3,76 @@ const Assignment = require("../models/Assignment");
 const Device = require("../models/Device");
 const User = require("../models/User");
 
+const getAdminDeviceIds = async (adminId) => {
+    if (!adminId) return [];
+
+    const adminConditions = [{ adminId }];
+    if (mongoose.Types.ObjectId.isValid(adminId)) {
+        adminConditions.push({ adminId: new mongoose.Types.ObjectId(adminId) });
+    }
+
+    const devices = await Device.find({
+        $or: adminConditions,
+        isRemoved: { $ne: true }
+    }).select("_id");
+    return devices.map(device => device._id);
+};
+
+const findAdminDevice = async (deviceId, adminId) => {
+    if (!adminId) return null;
+
+    const isObjectId = mongoose.Types.ObjectId.isValid(deviceId);
+    const escapedId = deviceId.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+    return Device.findOne({
+        $or: [
+            ...(isObjectId ? [{ _id: deviceId }] : []),
+            { deviceId },
+            { device_uid: deviceId },
+            { deviceId: { $regex: new RegExp(`^${escapedId}$`, 'i') } },
+            { device_uid: { $regex: new RegExp(`^${escapedId}$`, 'i') } }
+        ],
+        adminId,
+        isRemoved: { $ne: true }
+    });
+};
+
+const findAdminStaff = async (staffId, adminId, adminDeviceIds) => {
+    if (!adminId) return null;
+
+    const isObjectId = mongoose.Types.ObjectId.isValid(staffId);
+    const isAdminObjectId = mongoose.Types.ObjectId.isValid(adminId);
+    const adminConditions = [
+        { adminId },
+        { admin_id: adminId },
+        { admin: adminId },
+        { created_by: adminId },
+        { assignedDevice: { $in: adminDeviceIds } }
+    ];
+    if (isAdminObjectId) {
+        const adminObjectId = new mongoose.Types.ObjectId(adminId);
+        adminConditions.push(
+            { adminId: adminObjectId },
+            { admin_id: adminObjectId },
+            { admin: adminObjectId }
+        );
+    }
+
+    return User.findOne({
+        role: { $regex: /^staff$/i },
+        $and: [
+            {
+                $or: [
+                    ...(isObjectId ? [{ _id: staffId }] : []),
+                    { userId: staffId },
+                    { email: staffId },
+                    { empId: staffId }
+                ]
+            },
+            { $or: adminConditions }
+        ]
+    });
+};
+
 // Assign multiple devices to a staff member
 const assignDevicesToStaff = async (req, res) => {
     try {
@@ -30,15 +100,9 @@ const assignDevicesToStaff = async (req, res) => {
             });
         }
 
-        const isObjectId = mongoose.Types.ObjectId.isValid(staffIdInput);
-        const staff = await User.findOne({
-            $or: [
-                ...(isObjectId ? [{ _id: staffIdInput }] : []),
-                { userId: staffIdInput },
-                { email: staffIdInput },
-                { empId: staffIdInput }
-            ]
-        });
+        const adminId = req.user ? (req.user.id || req.user._id) : null;
+        const adminDeviceIds = await getAdminDeviceIds(adminId);
+        const staff = await findAdminStaff(staffIdInput, adminId, adminDeviceIds);
 
         if (!staff) {
             return res.status(404).json({
@@ -47,25 +111,24 @@ const assignDevicesToStaff = async (req, res) => {
             });
         }
 
-        const adminId = req.user ? (req.user.id || req.user._id) : null;
         const now = new Date();
         const createdAssignments = [];
+        const devices = [];
 
         for (const devIdInput of deviceIdsArray) {
             const devClean = String(devIdInput).trim();
-            const isDevObjId = mongoose.Types.ObjectId.isValid(devClean);
-            const device = await Device.findOne({
-                $or: [
-                    ...(isDevObjId ? [{ _id: devClean }] : []),
-                    { deviceId: devClean },
-                    { device_uid: devClean },
-                    { deviceId: { $regex: new RegExp(`^${devClean.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&')}$`, 'i') } },
-                    { device_uid: { $regex: new RegExp(`^${devClean.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&')}$`, 'i') } }
-                ]
-            });
+            const device = await findAdminDevice(devClean, adminId);
 
-            if (!device) continue;
+            if (!device) {
+                return res.status(404).json({
+                    success: false,
+                    message: `Device '${devClean}' not found or unauthorized`
+                });
+            }
+            devices.push(device);
+        }
 
+        for (const device of devices) {
             // Deactivate any existing active assignment for this device
             await Assignment.updateMany(
                 { device: device._id, status: "ACTIVE" },
@@ -144,18 +207,7 @@ const getAllAssignments = async (req, res) => {
     try {
         const adminId = req.user ? (req.user.id || req.user._id) : null;
         const isObjectId = mongoose.Types.ObjectId.isValid(adminId);
-
-        let myDevices = [];
-        if (adminId) {
-            myDevices = await Device.find({
-                $or: [
-                    { adminId: adminId },
-                    ...(isObjectId ? [{ adminId: new mongoose.Types.ObjectId(adminId) }] : [])
-                ]
-            }).select("_id deviceId device_uid locationName location floor status");
-        }
-        
-        const myDeviceIds = myDevices.map(d => d._id);
+        const myDeviceIds = await getAdminDeviceIds(adminId);
 
         let adminStaff = [];
         if (adminId) {
@@ -233,21 +285,19 @@ const getAllAssignments = async (req, res) => {
 const getStaffAssignments = async (req, res) => {
     try {
         const staffIdParam = req.params.staffId;
-        const isObjectId = mongoose.Types.ObjectId.isValid(staffIdParam);
-        const staff = await User.findOne({
-            $or: [
-                ...(isObjectId ? [{ _id: staffIdParam }] : []),
-                { userId: staffIdParam },
-                { email: staffIdParam },
-                { empId: staffIdParam }
-            ]
-        });
+        const adminId = req.user ? (req.user.id || req.user._id) : null;
+        const adminDeviceIds = await getAdminDeviceIds(adminId);
+        const staff = await findAdminStaff(staffIdParam, adminId, adminDeviceIds);
 
         if (!staff) {
             return res.status(404).json({ success: false, message: "Staff member not found" });
         }
 
-        const assignments = await Assignment.find({ staff: staff._id, status: "ACTIVE" })
+        const assignments = await Assignment.find({
+            staff: staff._id,
+            device: { $in: adminDeviceIds },
+            status: "ACTIVE"
+        })
             .populate("device")
             .sort({ assignedAt: -1 });
 
@@ -272,16 +322,8 @@ const unassignDevice = async (req, res) => {
         }
 
         const devClean = String(targetDeviceId).trim();
-        const isDevObjId = mongoose.Types.ObjectId.isValid(devClean);
-        const device = await Device.findOne({
-            $or: [
-                ...(isDevObjId ? [{ _id: devClean }] : []),
-                { deviceId: devClean },
-                { device_uid: devClean },
-                { deviceId: { $regex: new RegExp(`^${devClean.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&')}$`, 'i') } },
-                { device_uid: { $regex: new RegExp(`^${devClean.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&')}$`, 'i') } }
-            ]
-        });
+        const adminId = req.user ? (req.user.id || req.user._id) : null;
+        const device = await findAdminDevice(devClean, adminId);
 
         if (!device) {
             return res.status(404).json({ success: false, message: "Device not found" });
@@ -295,6 +337,10 @@ const unassignDevice = async (req, res) => {
 
         device.assignedStaff = null;
         await device.save();
+        await User.updateMany(
+            { assignedDevice: device._id },
+            { $unset: { assignedDevice: 1 } }
+        );
 
         if (global.io) {
             global.io.emit("assignments_updated", { deviceId: device._id });
@@ -321,37 +367,25 @@ const reassignDevice = async (req, res) => {
         }
 
         const devClean = String(deviceIdInput).trim();
-        const isDevObjId = mongoose.Types.ObjectId.isValid(devClean);
-        const device = await Device.findOne({
-            $or: [
-                ...(isDevObjId ? [{ _id: devClean }] : []),
-                { deviceId: devClean },
-                { device_uid: devClean },
-                { deviceId: { $regex: new RegExp(`^${devClean.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&')}$`, 'i') } },
-                { device_uid: { $regex: new RegExp(`^${devClean.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&')}$`, 'i') } }
-            ]
-        });
+        const adminId = req.user ? (req.user.id || req.user._id) : null;
+        const adminDeviceIds = await getAdminDeviceIds(adminId);
+        const device = await findAdminDevice(devClean, adminId);
 
         if (!device) {
             return res.status(404).json({ success: false, message: "Device not found" });
         }
 
-        const isStaffObjId = mongoose.Types.ObjectId.isValid(newStaffIdInput);
-        const newStaff = await User.findOne({
-            $or: [
-                ...(isStaffObjId ? [{ _id: newStaffIdInput }] : []),
-                { userId: newStaffIdInput },
-                { email: newStaffIdInput },
-                { empId: newStaffIdInput }
-            ]
-        });
+        const newStaff = await findAdminStaff(
+            newStaffIdInput,
+            adminId,
+            adminDeviceIds
+        );
 
         if (!newStaff) {
             return res.status(404).json({ success: false, message: "New Staff member not found" });
         }
 
         const now = new Date();
-        const adminId = req.user ? (req.user.id || req.user._id) : null;
         const oldStaffId = device.assignedStaff ? device.assignedStaff.toString() : null;
 
         // Deactivate current active assignments

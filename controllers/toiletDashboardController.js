@@ -25,7 +25,10 @@ const getToilets = async (req, res) => {
             queryConditions.push({ adminId: new mongoose.Types.ObjectId(adminId) });
         }
 
-        const adminDevices = await Device.find({ $or: queryConditions })
+        const adminDevices = await Device.find({
+            $or: queryConditions,
+            isRemoved: { $ne: true }
+        })
             .populate("assignedStaff", "name empId userId email")
             .sort({ createdAt: -1 })
             .lean();

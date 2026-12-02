@@ -17,7 +17,12 @@ const getToiletDetails = async (req, res) => {
         const { deviceId } = req.params;
 
         const device = await Device.findOne(
-            buildDeviceLookupQuery(deviceId)
+            {
+                $and: [
+                    buildDeviceLookupQuery(deviceId),
+                    { isRemoved: { $ne: true } }
+                ]
+            }
         ).populate("assignedStaff", "name empId userId email mobile_number designation");
 
         if (!device) {

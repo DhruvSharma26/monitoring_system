@@ -167,7 +167,8 @@ const getStaff = async (req, res) => {
                 $or: [
                     { adminId: adminId },
                     ...(isObjectId ? [{ adminId: new mongoose.Types.ObjectId(adminId) }] : [])
-                ]
+                ],
+                isRemoved: { $ne: true }
             }).select("_id");
             const myDeviceIds = myDevices.map(d => d._id);
 

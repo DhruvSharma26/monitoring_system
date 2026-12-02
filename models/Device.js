@@ -42,6 +42,13 @@ const deviceSchema = new mongoose.Schema(
         ref: "User"
     },
 
+    isRemoved: {
+        type: Boolean,
+        default: false
+    },
+
+    removedAt: Date,
+
     status: {
         type: String,
         enum: ["clean", "warning", "critical"],

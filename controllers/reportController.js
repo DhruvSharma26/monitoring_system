@@ -83,6 +83,7 @@ const getAdminDeviceScope = async (userObj) => {
         ];
     } else if (userObj && userObj.id) {
         query.adminId = userObj.id;
+        query.isRemoved = { $ne: true };
     }
     const devices = await Device.find(query).populate("assignedStaff").lean();
     const deviceIds = devices.map(d => d._id);

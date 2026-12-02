@@ -15,7 +15,10 @@ const getAdminDevices = async (adminId) => {
         if (mongoose.Types.ObjectId.isValid(adminId)) {
             queryConditions.push({ adminId: new mongoose.Types.ObjectId(adminId) });
         }
-        return await Device.find({ $or: queryConditions }).sort({ createdAt: -1 }).lean();
+        return await Device.find({
+            $or: queryConditions,
+            isRemoved: { $ne: true }
+        }).sort({ createdAt: -1 }).lean();
     }
     return [];
 };
