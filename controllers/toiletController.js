@@ -550,16 +550,16 @@ const getToiletAnalytics = async (req, res) => {
             cleaningDays.set(dateKey, (cleaningDays.get(dateKey) || 0) + 1);
         }
 
-        const toPoints = (days, valueForBucket, emptyDaysAreData = false) =>
+        const toPoints = (days, valueForBucket) =>
             selectedDays.map(dateKey => {
-                const hasData = days.has(dateKey) || emptyDaysAreData;
+                const hasData = days.has(dateKey);
                 const [year, month, day] = dateKey.split("-").map(Number);
                 const dayLabel = new Date(Date.UTC(year, month - 1, day, 12))
                     .toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC" });
                 return {
                     day: dayLabel,
                     date: dateKey,
-                    value: days.has(dateKey) ? valueForBucket(days.get(dateKey)) : 0,
+                    value: hasData ? valueForBucket(days.get(dateKey)) : 0,
                     hasData
                 };
             });
@@ -572,7 +572,7 @@ const getToiletAnalytics = async (req, res) => {
                 counterHistory: toPoints(counterDays, value => value),
                 odorHistory: toPoints(odorDays, bucket => Number((bucket.sum / bucket.count).toFixed(2))),
                 ratingHistory: toPoints(ratingDays, bucket => Number((bucket.sum / bucket.count).toFixed(2))),
-                cleaningHistory: toPoints(cleaningDays, value => value, true)
+                cleaningHistory: toPoints(cleaningDays, value => value)
             }
         });
     } catch (error) {

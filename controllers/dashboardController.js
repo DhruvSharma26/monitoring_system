@@ -149,7 +149,16 @@ const getDashboard = async (req, res) => {
         // Compute 24-hour unweighted average rating and total ratings count across devices
         const now = new Date();
         const twentyFourHoursAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-        const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+        const dayMilliseconds = 24 * 60 * 60 * 1000;
+        const istOffsetMilliseconds = 330 * 60 * 1000;
+        const todayIstDateKey = now.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+        const [todayYear, todayMonth, todayDay] = todayIstDateKey.split("-").map(Number);
+        const todayUtcStart = Date.UTC(todayYear, todayMonth - 1, todayDay);
+        const firstDayUtcStart = todayUtcStart - 6 * dayMilliseconds;
+        const usageRangeStart = new Date(firstDayUtcStart - istOffsetMilliseconds);
+        const usageRangeEnd = new Date(todayUtcStart + dayMilliseconds - istOffsetMilliseconds);
+        const getIstDateKey = timestamp =>
+            timestamp.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
 
         let totalRatings = 0;
         let sumParticularRatings = 0;
@@ -223,34 +232,28 @@ const getDashboard = async (req, res) => {
                     { device_uid: { $in: uidsRegex } },
                     { deviceId: { $in: uidsRegex } }
                 ],
-                timestamp: { $gte: sevenDaysAgo }
+                timestamp: { $gte: usageRangeStart, $lt: usageRangeEnd }
             }).lean();
         }
 
-        const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         const usage_data = [];
         const weekly_ratings = [];
 
-        for (let i = 6; i >= 0; i--) {
-            const dayStart = new Date();
-            dayStart.setDate(now.getDate() - i);
-            dayStart.setHours(0, 0, 0, 0);
-
-            const dayEnd = new Date();
-            dayEnd.setDate(now.getDate() - i);
-            dayEnd.setHours(23, 59, 59, 999);
-
-            const dayLabel = DAY_NAMES[dayStart.getDay()];
-            const targetDateStr = `${dayStart.getFullYear()}-${String(dayStart.getMonth() + 1).padStart(2, '0')}-${String(dayStart.getDate()).padStart(2, '0')}`;
-
+        for (let i = 0; i < 7; i++) {
+            const dayDate = new Date(firstDayUtcStart + i * dayMilliseconds);
+            const targetDateStr = dayDate.toISOString().slice(0, 10);
+            const dayLabel = DAY_NAMES[dayDate.getUTCDay()];
             const dayLogs = sensorLogs7Days.filter(log => {
-                if (log.date) return log.date === targetDateStr;
-                const logTime = new Date(log.timestamp).getTime();
-                return logTime >= dayStart.getTime() && logTime <= dayEnd.getTime();
+                if (typeof log.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(log.date)) {
+                    return log.date === targetDateStr;
+                }
+                const timestamp = new Date(log.timestamp || log.createdAt);
+                return !Number.isNaN(timestamp.getTime()) &&
+                    getIstDateKey(timestamp) === targetDateStr;
             });
 
             let dayUsageTotal = 0;
-            const deviceMap = {};
+            let dayHasUsageData = false;
 
             for (const device of devices) {
                 const devUids = [device.device_uid, device.deviceId, device._id ? device._id.toString() : null].filter(Boolean);
@@ -258,30 +261,51 @@ const getDashboard = async (req, res) => {
                     (l.device_uid && l.device_uid.toLowerCase() === u.toLowerCase()) || 
                     (l.deviceId && l.deviceId.toLowerCase() === u.toLowerCase())
                 ));
-                let maxCounter = 0;
+                let maxCounter = null;
                 for (const log of devLogs) {
-                    const c = Number(log.Counter ?? log.counter ?? log.CounterValue ?? 0) || 0;
-                    if (c > maxCounter) maxCounter = c;
+                    const rawCounter = log.Counter ?? log.counter ?? log.CounterValue ?? log.counterValue;
+                    if (rawCounter === undefined || rawCounter === null || rawCounter === "") continue;
+                    const counter = Number(rawCounter);
+                    if (Number.isFinite(counter) && (maxCounter === null || counter > maxCounter)) {
+                        maxCounter = counter;
+                    }
                 }
-                if (maxCounter === 0 && devLogs.length > 0) {
-                    maxCounter = devLogs.length;
-                }
-                deviceMap[device.device_uid || device._id] = maxCounter;
-            }
-
-            dayUsageTotal = Object.values(deviceMap).reduce((a, b) => a + b, 0);
-
-            let dayRatingAvg = averageRating;
-            if (dayLogs.length > 0) {
-                const explicitFeedbackLogs = dayLogs.filter(l => l.feedback !== undefined && l.feedback !== null && Number(l.feedback) > 0);
-                if (explicitFeedbackLogs.length > 0) {
-                    const sum = explicitFeedbackLogs.reduce((acc, l) => acc + calculateParticularRating(l.Counter, l.OdorSensVal, l.feedback), 0);
-                    dayRatingAvg = parseFloat((sum / explicitFeedbackLogs.length).toFixed(1));
+                if (maxCounter !== null) {
+                    dayUsageTotal += maxCounter;
+                    dayHasUsageData = true;
                 }
             }
 
-            usage_data.push({ label: dayLabel, count: dayUsageTotal });
-            weekly_ratings.push({ day: dayLabel, rating: dayRatingAvg });
+            const explicitFeedbackLogs = dayLogs.filter(log =>
+                log.feedback !== undefined &&
+                log.feedback !== null &&
+                Number.isFinite(Number(log.feedback)) &&
+                Number(log.feedback) > 0
+            );
+            const dayRatingAvg = explicitFeedbackLogs.length > 0
+                ? parseFloat((
+                    explicitFeedbackLogs.reduce(
+                        (sum, log) => sum + calculateParticularRating(
+                            log.Counter ?? log.counter,
+                            log.OdorSensVal ?? log.OdorLevel,
+                            log.feedback
+                        ),
+                        0
+                    ) / explicitFeedbackLogs.length
+                ).toFixed(1))
+                : null;
+
+            usage_data.push({
+                label: dayLabel,
+                date: targetDateStr,
+                count: dayUsageTotal,
+                hasData: dayHasUsageData
+            });
+            weekly_ratings.push({
+                day: dayLabel,
+                rating: dayRatingAvg,
+                hasData: dayRatingAvg !== null
+            });
         }
 
         return res.status(200).json({
@@ -596,7 +620,7 @@ const getToiletRatingComparison = async (req, res) => {
                 devUids.some(u => r.device_uid && r.device_uid.toLowerCase() === u.toLowerCase())
             );
 
-            let avg24h = 0.0;
+            let avg24h = null;
             let totRatings24h = devRatings24h.length;
 
             if (totRatings24h > 0) {
@@ -613,10 +637,6 @@ const getToiletRatingComparison = async (req, res) => {
                     totRatings24h = feedbackLogs.length;
                     const sum = feedbackLogs.reduce((acc, l) => acc + calculateParticularRating(l.Counter, l.OdorSensVal, l.feedback), 0);
                     avg24h = parseFloat((sum / totRatings24h).toFixed(2));
-                } else {
-                    // Default score based on device status
-                    const st = (device.status || 'clean').toLowerCase();
-                    avg24h = st === 'critical' ? 2.0 : (st === 'warning' || st === 'attention' ? 3.5 : 5.0);
                 }
             }
 
@@ -629,10 +649,18 @@ const getToiletRatingComparison = async (req, res) => {
                 totalRatings: totRatings24h,
                 status: (device.status || 'clean').toLowerCase()
             };
-        });
+        }).filter(device => device.averageRating !== null);
+
+        const cityAverage = toiletData.length > 0
+            ? parseFloat((
+                toiletData.reduce((sum, device) => sum + device.averageRating, 0) /
+                toiletData.length
+            ).toFixed(1))
+            : 0;
 
         res.status(200).json({
             success: true,
+            cityAverage,
             toilets: toiletData
         });
     } catch (error) {

@@ -263,7 +263,7 @@ function connectMQTT() {
 
         const getISTDateString = (dateInput) => {
           const d = parseMqttTimestamp(dateInput);
-          if (isNaN(d.getTime())) return null;
+          if (!d || isNaN(d.getTime())) return null;
           return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
         };
 
@@ -274,7 +274,11 @@ function connectMQTT() {
           return Boolean(inputDateStr && inputDateStr === todayDateStr);
         };
 
-        const recordTimestamp = parseMqttTimestamp(payload.timestamp);
+        const parsedTimestamp = parseMqttTimestamp(payload.timestamp);
+        const recordTimestamp = parsedTimestamp || new Date();
+        if (!parsedTimestamp) {
+          console.warn(`⚠️ MQTT payload for device ${du} has no valid timestamp; using message receipt time.`);
+        }
         const dateStr = getISTDateString(recordTimestamp);
 
         const sensorPayload = {
@@ -294,8 +298,28 @@ function connectMQTT() {
           $or: [{ device_uid: devRegex }, { deviceId: devRegex }]
         });
 
-        // Always save historical data for graphs, reports, and average ratings
-        await SensorData.create(sensorPayload);
+        // Update current state before historical writes so storage validation cannot block live updates.
+        const isCurrentDayEvent = isTodayIST(recordTimestamp);
+        if (isCurrentDayEvent) {
+          await LatestDeviceStatus.findOneAndUpdate(
+            { device_uid: du },
+            { $set: sensorPayload },
+            { upsert: true, new: true }
+          );
+          console.log(`📡 Updated LatestDeviceStatus for device ${du} with today's live data`);
+          if (global.io) {
+            global.io.emit("device_status_update", sensorPayload);
+          }
+        }
+
+        // Always attempt historical storage for graphs, reports, and average ratings.
+        try {
+          await SensorData.create(sensorPayload);
+          console.log(`💾 Historical SensorData saved for device ${du} (date: ${dateStr})`);
+        } catch (storageError) {
+          console.error(`❌ Failed to save historical SensorData for device ${du}:`, storageError.message);
+        }
+
         try {
           const ratingService = require("./services/ratingService");
           await ratingService.recordParticularRating({
@@ -309,32 +333,11 @@ function connectMQTT() {
         } catch (rErr) {
           console.log("Error recording particular rating:", rErr.message);
         }
-        console.log(`💾 Historical SensorData saved for device ${du} (date: ${dateStr})`);
 
         // Check if timestamp belongs to current day (IST)
-        const isCurrentDayEvent =
-          recordTimestamp !== null && isTodayIST(recordTimestamp);
         if (!isCurrentDayEvent) {
-          if (!recordTimestamp) {
-            console.log(`ℹ️ MQTT payload for device ${du} has no valid timestamp — saved to historical SensorData, but skipping live status update & alert creation.`);
-            return;
-          }
           console.log(`ℹ️ MQTT payload timestamp [${payload.timestamp}] date (${getISTDateString(payload.timestamp)}) is NOT today (${getISTDateString(new Date())}) in IST — Saved to historical SensorData for reports/graphs, but skipping live status update & alert creation.`);
           return;
-        }
-
-        // Update latest device state ONLY for current-day events
-        await LatestDeviceStatus.findOneAndUpdate(
-          { device_uid: du },
-          { $set: sensorPayload },
-          { upsert: true, new: true }
-        );
-
-        console.log(`📡 Updated LatestDeviceStatus for device ${du} with today's live data`);
-
-        // 1. Emit live status WebSocket event to all connected clients
-        if (global.io) {
-          global.io.emit("device_status_update", sensorPayload);
         }
 
         // 2. Evaluate Alerts & Thresholds for Current-Day Events
